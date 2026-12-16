@@ -1,0 +1,158 @@
+---
+tags: [Payments]
+title: "Payment Flows"
+sidebarTitle: "Payment Flows"
+---
+Hyperswitch provides flexible payment processing with multiple flow patterns to accommodate different business needs. The system supports one-time payments, saved payment methods, and recurring billing through a comprehensive API design.
+
+This page explains the concepts behind those flows. For the calls to make in each flow, step by step, see [User Guides](/v1/payments/user-guides).
+
+## Payment Flow Types
+
+```mermaid
+graph TD
+    A["Payment Request"] --> B{"Payment Type"}
+    B -->|One-time| C["One-time Payment Flows"]
+    B -->|Save for Future| D["Payment Method Storage"]
+    B -->|Recurring| E["Recurring Payment Flows"]
+```
+
+| Flow | What it does | Guide |
+|------|--------------|-------|
+| One-time payment | Charges a card in one call: authorize and capture together. | [Create a Payment](/v1/payments/user-guides#create-a-payment) |
+| Authorize now, capture later | Holds the funds, then captures them in one or more later calls, or releases them. | [Manual Capture](/v1/payments/user-guides#manual-capture) |
+| Fully decoupled flow | Creates the payment first and confirms it once all its details are known. | [Fully Decoupled Flow](/v1/payments/user-guides#fully-decoupled-flow) |
+| Save a payment method | Saves the card during a payment, for later payments with or without the customer. | [Save Card Flow](/v1/payments/user-guides#save-card-flow) |
+| Recurring payments | Charges a saved card later without the customer. | [Mandate Setup (Customer-Initiated Transaction)](/v1/payments/user-guides#mandate-setup-customer-initiated-transaction) |
+
+## Capture Methods
+
+The `capture_method` you send when you create a payment decides when the funds are captured. To use them, see [Manual Capture](/v1/payments/user-guides#manual-capture).
+
+| `capture_method` | What it does |
+|------------------|--------------|
+| `automatic` | The default. Funds are captured immediately. |
+| `manual` | Funds are captured in one separate call. |
+| `manual_multiple` | Funds are captured in several partial amounts, in separate calls. See [Multiple Partial Captures](/v1/payments/user-guides#multiple-partial-captures). |
+| `sequential_automatic` | Authorize and capture run as separate steps. Effectively the same as `automatic` for most connectors. |
+
+<Note>
+The API spec also lists `scheduled`, but it isn't implemented. A payment create, update or confirm request with `capture_method: "scheduled"` returns `501 Not Implemented`. To capture later, use `manual` or `manual_multiple`.
+</Note>
+
+## Saving Payment Methods
+
+`setup_future_usage` on a payment tells Hyperswitch to save the payment method, and how you'll use it later.
+
+```mermaid
+graph LR
+    A["Payment Request"] --> B["Add setup_future_usage"]
+    B --> C{"Usage Type"}
+    C -->|"off_session"| D["For Recurring/MIT"]
+    C -->|"on_session"| E["For Customer-Present"]
+    D --> F["payment_method_id Returned"]
+    E --> F
+```
+
+- **`on_session`**: Use when the customer is actively present during the transaction. This is typical for scenarios like saving card details for faster checkouts in subsequent sessions where the customer will still be present to initiate the payment (e.g., card vaulting for e-commerce sites).
+- **`off_session`**: Use when you intend to charge the customer later without their active involvement at the time of charge. This is suitable for subscriptions, recurring billing, or merchant-initiated transactions (MITs) where the customer has pre-authorized future charges.
+
+To save a card, see [Save Card Flow](/v1/payments/user-guides#save-card-flow).
+
+### PCI Compliance and `payment_method_id`
+
+Storing `payment_method_id` (which is a token representing the actual payment instrument, which could be a payment token, network token, or payment processor token) significantly reduces your PCI DSS scope. Hyperswitch securely stores the sensitive card details and provides you with this token. While you still need to ensure your systems handle `payment_method_id` and related customer data securely, you avoid the complexities of storing raw card numbers. Always consult with a PCI QSA to understand your specific compliance obligations.
+
+## Customer-Initiated and Merchant-Initiated Payments
+
+A recurring card starts with a customer-initiated transaction (CIT): a payment the customer makes while present, which saves the card. Later charges you make without the customer are merchant-initiated transactions (MITs).
+
+```mermaid
+graph TD
+    A["CIT Setup"] --> B{"Setup Type"}
+    B -->|"With Charge"| C["Amount > 0<br/>setup_future_usage: off_session"]
+    B -->|"Zero Dollar Auth"| D["Amount: 0<br/>payment_type: setup_mandate"]
+    C --> E["payment_method_id"]
+    D --> E
+```
+
+The setup can charge the customer, for example a first $100 subscription payment, or save the card with a zero dollar authorization. See [Mandate Setup (Customer-Initiated Transaction)](/v1/payments/user-guides#mandate-setup-customer-initiated-transaction) and [Merchant-Initiated Transaction Using Payment Method ID](/v1/payments/user-guides#merchant-initiated-transaction-using-payment-method-id).
+
+## The Return URL
+
+When a payment needs the customer to leave your page, for example for [3D Secure](/v1/payments/user-guides#3ds-payment), Hyperswitch sends them back to the `return_url` you passed, with the payment's result as parameters. The parameters are in the query string, or in the body of an HTTP POST if your profile has `redirect_to_merchant_with_http_post` turned on.
+
+This is what a URL looks like after redirection to a `return_url` of `https://example.com/checkout/complete`:
+
+`https://example.com/checkout/complete?status=succeeded&payment_id=pay_NCv9vc19f8aa75OpFxH8&payment_intent_client_secret=pay_NCv9vc19f8aa75OpFxH8_secret_V4zAc7V0C8WAw6FECMKM&amount=10000&manual_retry_allowed=false&signature=4fae0cfa775e4551db9356563d4b98b55662fe3c1c945fe215d90ccf3541282c535909ae901d82174d6b1e46ba1684aa0aa4c8861be0e2a9ef6f950a975d5014&signature_algorithm=HMAC-SHA512`
+
+The available parameters are as follows:
+
+- **status** - The payment's status, which can be any of the statuses in the [Payment Status Lifecycle](#payment-status-lifecycle).
+- **payment_id** - The ID of the payment.
+- **payment_intent_client_secret** - This is the client secret associated with the payment. This can be used to retrieve the payment status from hyperswitch.
+- **amount** - The payment amount. It isn't sent when the profile redirects with HTTP POST (`redirect_to_merchant_with_http_post`).
+- **manual_retry_allowed** - whether this payment can be retried or not.
+- **signature** - A HMAC signature of the payload, this can be verified using the `payment_response_hash_key`. Sent only when `enable_payment_response_hash` is enabled on the profile.
+- **signature_algorithm** - The HMAC algorithm used to calculate the signature. Sent only with `signature`.
+
+<Warning>
+Anyone can edit the query string, so don't fulfil an order based on `status` alone. Verify `signature`, or retrieve the payment from your server with [`GET /payments/{payment_id}`](/v1/payments/payments--retrieve) before you act on the result.
+</Warning>
+
+## Payment Status Lifecycle
+
+Hyperswitch handles the complex functionality of a comprehensive payments flow through the Payments object that transitions through multiple states during its payments lifecycle. Given below are the various statuses a payment can have:
+
+| Payment Status | Description |
+| -------------- | ----------- |
+| requires_payment_method | Once you create a payment through payments/create endpoint with no payment method attached to it, the payments object transitions to ‘requires_payment_method’. |
+| requires_confirmation | After attaching a payment method through payments/update endpoint, the payments object requires you to confirm the payment. |
+| requires_customer_action | Once the payment is confirmed through payments/confirm endpoint, if additional authentication is required, the payments object transitions to this state. |
+| requires_merchant_action | The payment is waiting on some action from the merchant (e.g., manual fraud approval). |
+| requires_capture | The payment is authorized and waiting to be captured. A payment reaches this status when `capture_method` is `manual` or `manual_multiple`. |
+| processing | The payment processor is still processing the payment. The status updates through a webhook from the processor or by polling the processor. |
+| succeeded | The payments object reaches success state post confirmation of successful processing from the payment processor. |
+| failed | The payments object transitions to a failed state when the payment processor confirms the processing failure. |
+| cancelled | The payment has been cancelled. |
+| cancelled_post_capture | The payment has been cancelled after capture. |
+| partially_captured | The payment has been captured partially, and the remaining amount cannot be captured. |
+| partially_captured_and_capturable | The payment has been captured partially and the remaining amount is capturable. |
+| partially_captured_and_processing | The payment has been captured partially, and the payment processor is still processing the remaining amount. |
+| partially_authorized_and_requires_capture | The payment has been authorized for a partial amount and requires capture. |
+| conflicted | There has been a discrepancy between the amount/currency sent in the request and the amount/currency received by the processor. Applicable for Crypto payments and Bank transfer payments (EU) where user can change the amount on Bank page. |
+| expired | The payment expired before it could be captured. |
+| review | The payment has been marked for manual review because of an unexpected response from the connector, for example a capture that fails after the payment was marked as successful. You can resolve it through the API, or a webhook from the connector can update it. |
+
+**Terminal states:** `succeeded`, `failed`, `cancelled`, `cancelled_post_capture`, `partially_captured` and `expired` are terminal states requiring no further action.
+
+### Common Status Paths
+
+```mermaid
+stateDiagram-v2
+    state "Create payment" as Create
+    state "Final status" as Final
+    state "Payment confirmed" as confirmed
+    Create --> RequiresPaymentMethod: create without confirm
+    Create --> confirmed: create with confirm=true
+    RequiresPaymentMethod --> RequiresConfirmation: update with payment method
+    RequiresPaymentMethod --> confirmed: confirm with payment method
+    RequiresConfirmation --> confirmed: confirm
+    confirmed --> RequiresCustomerAction: 3DS needed
+    confirmed --> Processing: no 3DS
+    RequiresCustomerAction --> Processing: 3DS complete
+    Processing --> Failed: payment failed
+    Processing --> RequiresCapture: manual capture
+    Processing --> Succeeded: automatic capture
+    RequiresCapture --> Cancelled: cancel API call
+    RequiresCapture --> PartiallyCaptured: partial capture
+    RequiresCapture --> Succeeded: capture API call
+    RequiresCapture --> Expired: authorization expired
+    Failed --> Final
+    Cancelled --> Final
+    PartiallyCaptured --> Final
+    Succeeded --> Final
+    Expired --> Final
+```
+
+The diagram shows the most common paths. It starts when you create the payment and ends at a final status, after which the status doesn't change. "Create payment", "Payment confirmed" and "Final status" are steps, not statuses: after the payment is confirmed, Hyperswitch checks whether the card needs 3D Secure. `Processing` here stands for the time Hyperswitch is waiting on the processor. A payment the processor answers at once can go straight from confirm to its result. The table above lists every status, in the snake_case form the API returns.
